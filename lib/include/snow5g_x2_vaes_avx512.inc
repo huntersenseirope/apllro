@@ -1,0 +1,681 @@
+%ifndef _SNOW5G_X2_VAES_AVX512_ASM_
+%define _SNOW5G_X2_VAES_AVX512_ASM_
+
+;;
+;; Copyright (c) 2025-2026, Intel Corporation
+;;
+;; SPDX-License-Identifier: BSD-3-Clause
+;;
+%include "include/mb_mgr_datastruct.inc"
+%include "include/transpose_avx512.inc"
+%include "include/imb_job.inc"
+%include "include/align_avx512.inc"
+%include "include/cet.inc"
+%include "include/clear_regs.inc"
+%include "include/os.inc"
+
+mksection .rodata
+default rel
+
+align 64
+sigma:
+dq 0xd0905010c080400
+dq 0xf0b07030e0a0602
+dq 0xd0905010c080400
+dq 0xf0b07030e0a0602
+
+align 64
+zero:
+dq 0x0000000000000000
+dq 0x0000000000000000
+dq 0x0000000000000000
+dq 0x0000000000000000
+
+align 64
+alpha:
+times 16 dw 0x4a6d
+times 16 dw 0x4a6d
+
+align 64
+beta:
+times 16 dw 0xcc87
+times 16 dw 0xcc87
+
+mksection .text
+
+%ifdef LINUX
+%define arg1    rdi
+%define arg2    rsi
+%define arg3    rdx
+%else
+%define arg1    rcx
+%define arg2    rdx
+%define arg3    r8
+%endif
+
+;; Lane selection for 2-lane (lane pair) macros: which lanes access memory
+%define SNOW5G_LANE0_ONLY      0
+%define SNOW5G_LANE1_ONLY      1
+%define SNOW5G_BOTH_LANES      2
+%define SNOW5G_NO_LANES        3
+
+struc STACK
+_gpr_save:      resq    8
+%ifndef LINUX
+_xmm_save:      resb    (16 * 10)       ; XMM6-15 save area (Windows only)
+%endif
+_rsp_save:      resq    1
+endstruc
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; Saves register contents and creates stack frame
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+%macro SNOW5G_FUNC_START 0
+        mov     rax, rsp
+        sub     rsp, STACK_size
+        and     rsp, ~63
+
+        mov     [rsp + _gpr_save + 8 * 0], rbx
+        mov     [rsp + _gpr_save + 8 * 1], rbp
+        mov     [rsp + _gpr_save + 8 * 2], r12
+        mov     [rsp + _gpr_save + 8 * 3], r13
+        mov     [rsp + _gpr_save + 8 * 4], r14
+        mov     [rsp + _gpr_save + 8 * 5], r15
+%ifndef LINUX
+        mov     [rsp + _gpr_save + 8 * 6], rsi
+        mov     [rsp + _gpr_save + 8 * 7], rdi
+        ;; Save XMM6-15 (Windows callee-saved)
+        vmovdqa [rsp + _xmm_save + 16 * 0], xmm6
+        vmovdqa [rsp + _xmm_save + 16 * 1], xmm7
+        vmovdqa [rsp + _xmm_save + 16 * 2], xmm8
+        vmovdqa [rsp + _xmm_save + 16 * 3], xmm9
+        vmovdqa [rsp + _xmm_save + 16 * 4], xmm10
+        vmovdqa [rsp + _xmm_save + 16 * 5], xmm11
+        vmovdqa [rsp + _xmm_save + 16 * 6], xmm12
+        vmovdqa [rsp + _xmm_save + 16 * 7], xmm13
+        vmovdqa [rsp + _xmm_save + 16 * 8], xmm14
+        vmovdqa [rsp + _xmm_save + 16 * 9], xmm15
+%endif
+        mov     [rsp + _rsp_save], rax          ;; original SP
+%endmacro
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; Restores register contents and removes the stack frame
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+%macro SNOW5G_FUNC_END 0
+%ifdef SAFE_DATA
+        clear_scratch_zmms_asm
+%else
+        vzeroupper
+%endif
+        mov     rbx, [rsp + _gpr_save + 8 * 0]
+        mov     rbp, [rsp + _gpr_save + 8 * 1]
+        mov     r12, [rsp + _gpr_save + 8 * 2]
+        mov     r13, [rsp + _gpr_save + 8 * 3]
+        mov     r14, [rsp + _gpr_save + 8 * 4]
+        mov     r15, [rsp + _gpr_save + 8 * 5]
+%ifndef LINUX
+        mov     rsi, [rsp + _gpr_save + 8 * 6]
+        mov     rdi, [rsp + _gpr_save + 8 * 7]
+        ;; Restore XMM6-15 (Windows callee-saved)
+        vmovdqa xmm6,  [rsp + _xmm_save + 16 * 0]
+        vmovdqa xmm7,  [rsp + _xmm_save + 16 * 1]
+        vmovdqa xmm8,  [rsp + _xmm_save + 16 * 2]
+        vmovdqa xmm9,  [rsp + _xmm_save + 16 * 3]
+        vmovdqa xmm10, [rsp + _xmm_save + 16 * 4]
+        vmovdqa xmm11, [rsp + _xmm_save + 16 * 5]
+        vmovdqa xmm12, [rsp + _xmm_save + 16 * 6]
+        vmovdqa xmm13, [rsp + _xmm_save + 16 * 7]
+        vmovdqa xmm14, [rsp + _xmm_save + 16 * 8]
+        vmovdqa xmm15, [rsp + _xmm_save + 16 * 9]
+%endif
+        mov     rsp, [rsp + _rsp_save]  ; original SP
+%endmacro
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; Clock FSM state machine for 2 lanes
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+%macro SNOW5G_FSM_CLOCK_2 6
+%define %%FSM_R1               %1  ;; [in/out] ymm with FSM 1 values
+%define %%FSM_R2               %2  ;; [in/out] ymm with FSM 2 values
+%define %%FSM_R3               %3  ;; [in/out] ymm with FSM 3 values
+%define %%LFSR_A_HDQ           %4  ;; [in] ymm with LFSR A high DQW
+%define %%TEMP_1               %5  ;; [clobbered] temporary ymm register
+%define %%TEMP_2               %6  ;; [clobbered] temporary ymm register
+
+        vpxorq          %%TEMP_1, %%LFSR_A_HDQ, %%FSM_R3        ; TEMP_1 = R3 XOR LFSR_A [0:7]
+        vpaddw          %%TEMP_1, %%TEMP_1, %%FSM_R2            ; TEMP_1 += R2
+        vaesenc         %%FSM_R3, %%FSM_R2, [rel zero]          ; R3 = AESR(R2) (encryption round key C1 = 0)
+        vaesenc         %%FSM_R2, %%FSM_R1, [rel zero]          ; R2 = AESR(R1) (encryption round key C2 = 0)
+        vpshufb         %%FSM_R1, %%TEMP_1, [rel sigma]         ; FSM_R1 = sigma(TEMP_1)
+
+%endmacro
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; LFSR & FSM initialization for a new job (single key-iv pair)
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+%macro SNOW_5G_LFSR_FSM_INIT_SUBMIT 7
+%define %%STATE         %1 ;; [in] pointer to state structure
+%define %%LANE          %2 ;; [in] lane number 0-7
+%define %%KEY           %3 ;; [in] address of key
+%define %%IV            %4 ;; [in] address of iv
+%define %%TMP1          %5 ;; [clobbered] temporary ymm register
+%define %%TMP2          %6 ;; [clobbered] temporary ymm register
+%define %%TMP_GP        %7 ;; [clobbered] temporary general purpose register
+        vmovdqu      %%TMP1,  [%%KEY]
+        ; store copy of the key
+        mov [%%STATE + _snow5g_args_keys + %%LANE*8], %%KEY
+        vmovdqu      XWORD(%%TMP2),  [%%IV]
+
+        ; Calculate lane offset for 16-byte structures
+        mov %%TMP_GP, %%LANE
+        shl %%TMP_GP, 4  ; %%TMP_GP = %%LANE * 16
+
+        vmovdqu [%%STATE + _snow5g_args_LFSRA_LO + %%TMP_GP], XWORD(%%TMP2)
+
+        vmovdqu [%%STATE + _snow5g_args_LFSRA_HI + %%TMP_GP], XWORD(%%TMP1)
+        vextracti128 XWORD(%%TMP2), %%TMP1, 1
+        vmovdqu [%%STATE + _snow5g_args_LFSRB_HI + %%TMP_GP], XWORD(%%TMP2)
+
+        vpxorq XWORD(%%TMP2), XWORD(%%TMP2), XWORD(%%TMP2)
+        vmovdqu [%%STATE + _snow5g_args_FSM_1 + %%TMP_GP], XWORD(%%TMP2)
+        vmovdqu [%%STATE + _snow5g_args_FSM_2 + %%TMP_GP], XWORD(%%TMP2)
+        vmovdqu [%%STATE + _snow5g_args_FSM_3 + %%TMP_GP], XWORD(%%TMP2)
+        vmovdqu [%%STATE + _snow5g_args_LFSRB_LO + %%TMP_GP], XWORD(%%TMP2)
+
+%endmacro
+
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; Update SNOW5G LFSR
+;; for i in [0,7]:
+;;    tmpa_i = alpha(a_i)  + b_i + a_(i + 7)
+;;    tmpb_i = beta(b_i)   + a_i + b_(i + 8)
+;;
+;; alpha(x) / beta(x):
+;;      if  (x & 0x0001): (x << 1) 1 XOR 0x1a6d(alpha) / 0xcc87(beta)
+;;      else            : (x << 1) 1
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+%macro SNOW5G_LFSR_UPDATE 10
+%define %%LFSR_A_LDQ        %1 ;; [in/out] ymm with LFSR A low DQW
+%define %%LFSR_A_HDQ        %2 ;; [in/out] ymm with LFSR A high DQW
+%define %%LFSR_B_LDQ        %3 ;; [in/out] ymm with LFSR B low DQW
+%define %%LFSR_B_HDQ        %4 ;; [in/out] ymm with LFSR B high DQW
+%define %%LFSR_A_NEW        %5 ;; [clobbered] ymm register for new LFSR_A_HDQ
+%define %%LFSR_B_NEW        %6 ;; [clobbered] ymm register for new LFSR_B_HDQ
+%define %%KEYSTREAM         %7 ;; [in] keystream (ymm or memory) XORed into new LFSR_A_HDQ under %%KREG; 'none' skips the XOR (cipher phase)
+%define %%KREG              %8 ;; [in] k-register mask for INIT phase (ignored when %%KEYSTREAM is 'none')
+%define %%TEMP1             %9 ;; [clobbered] temporary ymm register
+%define %%TEMP2             %10 ;; [clobbered] temporary ymm register; may alias %%KEYSTREAM (first written after the XOR)
+
+        vpalignr %%TEMP1, %%LFSR_A_HDQ, %%LFSR_A_LDQ, 14    ; lfsrA [14:7]
+        ;; calculate alpha(lfsrA [7:0]); LFSR_B_NEW is free scratch until the B update
+        vpsraw %%LFSR_B_NEW, %%LFSR_A_LDQ, 15                  ; 16-bit mask with sign bits preserved
+        vpaddw %%LFSR_A_NEW, %%LFSR_A_LDQ, %%LFSR_A_LDQ       ; (a_i << 1)
+        vpternlogq %%LFSR_A_NEW, %%LFSR_B_NEW, [rel alpha], 0x78 ; (a_i << 1) XOR (sign_mask AND alpha)
+        ;; new LFSR_A_HDQ = alpha(lfsrA[7:0]) XOR lfsrA[14:7] XOR LFSR_B_LDQ
+        vpternlogq  %%LFSR_A_NEW, %%TEMP1, %%LFSR_B_LDQ, 0x96
+
+%ifnidn %%KEYSTREAM, none
+        ;; XOR with keystream - only during INIT1/INIT2 phases (mask is 0 otherwise)
+        vpxorq          %%LFSR_A_NEW{%%KREG}, %%LFSR_A_NEW, %%KEYSTREAM
+%endif
+
+        vmovdqa32 %%LFSR_B_NEW, %%LFSR_A_LDQ                  ; lfsrA [7:0]
+        vpaddw %%TEMP1, %%LFSR_B_LDQ, %%LFSR_B_LDQ             ; (b_i << 1)
+        vpsraw %%TEMP2, %%LFSR_B_LDQ, 15                       ; 16-bit mask with sign bits preserved
+        vpternlogq %%TEMP1, %%TEMP2, [rel beta], 0x78           ; (b_i << 1) XOR (sign_mask AND beta)
+        ;; new LFSR_B_HDQ = beta(lfsrB[7:0]) XOR lfsrA[7:0] XOR LFSR_B_HDQ
+        vpternlogq  %%LFSR_B_NEW, %%TEMP1, %%LFSR_B_HDQ, 0x96
+
+        ;; shift LFSR state: LDQ <- HDQ, HDQ <- NEW
+        vmovdqa32         %%LFSR_A_LDQ, %%LFSR_A_HDQ
+        vmovdqa32         %%LFSR_B_LDQ, %%LFSR_B_HDQ
+        vmovdqa32         %%LFSR_A_HDQ, %%LFSR_A_NEW
+        vmovdqa32         %%LFSR_B_HDQ, %%LFSR_B_NEW
+
+%endmacro
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; Store/load LFSR and FSM state to/from memory (lane pair 0 only)
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+%macro LFSR_FSM_STATE_X2 9
+%define %%PTR           %1
+%define %%TYPE          %2
+%define %%FSM_R1        %3  ;; [in/out] ymm: lane-pair FSM_R1
+%define %%FSM_R2        %4  ;; [in/out] ymm: lane-pair FSM_R2
+%define %%FSM_R3        %5  ;; [in/out] ymm: lane-pair FSM_R3
+%define %%LFSR_A_LDQ    %6  ;; [in/out] ymm: lane-pair LFSR_A_LDQ
+%define %%LFSR_A_HDQ    %7  ;; [in/out] ymm: lane-pair LFSR_A_HDQ
+%define %%LFSR_B_LDQ    %8  ;; [in/out] ymm: lane-pair LFSR_B_LDQ
+%define %%LFSR_B_HDQ    %9  ;; [in/out] ymm: lane-pair LFSR_B_HDQ
+
+%ifidn %%TYPE, STORE
+        vmovdqa64      [%%PTR + _snow5g_args_LFSRA_LO], %%LFSR_A_LDQ
+        vmovdqa64      [%%PTR + _snow5g_args_LFSRA_HI], %%LFSR_A_HDQ
+        vmovdqa64      [%%PTR + _snow5g_args_LFSRB_LO], %%LFSR_B_LDQ
+        vmovdqa64      [%%PTR + _snow5g_args_LFSRB_HI], %%LFSR_B_HDQ
+        vmovdqa64      [%%PTR + _snow5g_args_FSM_1], %%FSM_R1
+        vmovdqa64      [%%PTR + _snow5g_args_FSM_2], %%FSM_R2
+        vmovdqa64      [%%PTR + _snow5g_args_FSM_3], %%FSM_R3
+%else
+        vmovdqa64      %%LFSR_A_LDQ, [%%PTR + _snow5g_args_LFSRA_LO]
+        vmovdqa64      %%LFSR_A_HDQ, [%%PTR + _snow5g_args_LFSRA_HI]
+        vmovdqa64      %%LFSR_B_LDQ, [%%PTR + _snow5g_args_LFSRB_LO]
+        vmovdqa64      %%LFSR_B_HDQ, [%%PTR + _snow5g_args_LFSRB_HI]
+        vmovdqa64      %%FSM_R1, [%%PTR + _snow5g_args_FSM_1]
+        vmovdqa64      %%FSM_R2, [%%PTR + _snow5g_args_FSM_2]
+        vmovdqa64      %%FSM_R3, [%%PTR + _snow5g_args_FSM_3]
+%endif
+%endmacro
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; Generate keystream (saved to the stack), clock FSM and update LFSR for one
+;; lane pair, without encrypting data (init rounds and HQP generation).
+;; The keystream is fed back into the LFSR under %%KREG_INIT.
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+%macro SNOW5G_KEYSTREAM_ONLY_ROUND_X2 13
+%define %%FSM_R1               %1  ;; [in/out] FSM R1 register
+%define %%FSM_R2               %2  ;; [in/out] FSM R2 register
+%define %%FSM_R3               %3  ;; [in/out] FSM R3 register
+%define %%LFSR_A_LDQ           %4  ;; [in/out] LFSR A low DQW
+%define %%LFSR_A_HDQ           %5  ;; [in/out] LFSR A high DQW
+%define %%LFSR_B_LDQ           %6  ;; [in/out] LFSR B low DQW
+%define %%LFSR_B_HDQ           %7  ;; [in/out] LFSR B high DQW
+%define %%LFSR_A_SAVE_REG      %8  ;; [clobbered] ymm register for new LFSR_A_HDQ
+%define %%LFSR_B_SAVE_REG      %9  ;; [clobbered] ymm register for new LFSR_B_HDQ
+%define %%KEYSTREAM_SAVE       %10 ;; [in] stack offset for keystream save
+%define %%TEMP1                %11 ;; [clobbered] temporary ymm register
+%define %%TEMP2                %12 ;; [clobbered] temporary ymm register
+%define %%KREG_INIT            %13 ;; [in] k-register mask for INIT phase
+
+        ;; Generate keystream
+        vpaddw          %%TEMP1, %%LFSR_B_HDQ, %%FSM_R1
+        vpxorq          %%TEMP1, %%FSM_R2, %%TEMP1
+        vmovdqa32       [rsp + %%KEYSTREAM_SAVE], %%TEMP1
+
+        SNOW5G_FSM_CLOCK_2 %%FSM_R1, %%FSM_R2, %%FSM_R3, %%LFSR_A_HDQ, %%TEMP2, %%LFSR_A_SAVE_REG
+        ;; keystream still live in TEMP1: feed the init XOR from the register
+        ;; (keeps the store->load round trip off the LFSR critical path)
+        SNOW5G_LFSR_UPDATE %%LFSR_A_LDQ, %%LFSR_A_HDQ, %%LFSR_B_LDQ, %%LFSR_B_HDQ, %%LFSR_A_SAVE_REG, %%LFSR_B_SAVE_REG, %%TEMP1, %%KREG_INIT, %%TEMP2, %%TEMP1
+
+%endmacro
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; Optimized enc/dec for 2-lane (uses pre-loaded pointers and masks)
+;; Lane 0/1 loads and stores are masked with k2/k3.
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+%macro SNOW5G_ENC_DEC_LANE_PAIR_X2 20
+%define %%FSM_R1               %1  ;; [in/out] FSM R1 register
+%define %%FSM_R2               %2  ;; [in/out] FSM R2 register
+%define %%FSM_R3               %3  ;; [in/out] R3 ^ LFSR_A_HDQ (R3X form, see SNOW5G_FSM_CLOCK_2_R3X)
+%define %%LFSR_A_LDQ           %4  ;; [in/out] LFSR A low DQW
+%define %%LFSR_A_HDQ           %5  ;; [in/out] LFSR A high DQW
+%define %%LFSR_B_LDQ           %6  ;; [in/out] LFSR B low DQW
+%define %%LFSR_B_HDQ           %7  ;; [in/out] LFSR B high DQW
+%define %%LFSR_A_NEW           %8  ;; [clobbered] ymm scratch
+%define %%LFSR_B_NEW           %9  ;; [clobbered] ymm scratch
+%define %%KEYSTREAM_SAVE_REG   %10 ;; [clobbered] ymm scratch
+%define %%TEMP1                %11 ;; [clobbered] temporary ymm register
+%define %%TEMP2                %12 ;; [clobbered] temporary ymm register
+%define %%SRC_PTR0             %13 ;; [in] pre-loaded src pointer lane 0
+%define %%SRC_PTR1             %14 ;; [in] pre-loaded src pointer lane 1
+%define %%DST_PTR0             %15 ;; [in] pre-loaded dst pointer lane 0
+%define %%DST_PTR1             %16 ;; [in] pre-loaded dst pointer lane 1
+%define %%OFFSET               %17 ;; [in] current offset to src/dst
+%define %%CONST_ZERO           %18 ;; [in] ymm with zero (AES round key)
+%define %%MEM_LANES            %19 ;; [in] lane selector: SNOW5G_BOTH_LANES, _LANE0_ONLY, _LANE1_ONLY or _NO_LANES
+%define %%KREG_INIT            %20 ;; [in] k-register: lanes in init mode (keystream fed back to the LFSR)
+
+        ;; keystream = (LFSR_B_HDQ + R1) XOR R2
+        vpaddw          %%KEYSTREAM_SAVE_REG, %%LFSR_B_HDQ, %%FSM_R1
+        vpxorq          %%KEYSTREAM_SAVE_REG, %%FSM_R2, %%KEYSTREAM_SAVE_REG
+
+        ;; Enc/dec output: no memory access is issued for a lane in init/idle mode
+%if %%MEM_LANES == SNOW5G_BOTH_LANES || %%MEM_LANES == SNOW5G_LANE0_ONLY
+        vmovdqu8        XWORD(%%LFSR_A_NEW){k2}{z}, [%%SRC_PTR0 + %%OFFSET]
+        vpxorq          XWORD(%%TEMP1), XWORD(%%KEYSTREAM_SAVE_REG), XWORD(%%LFSR_A_NEW)
+        vmovdqu8        [%%DST_PTR0 + %%OFFSET]{k2}, XWORD(%%TEMP1)
+%endif
+%if %%MEM_LANES == SNOW5G_BOTH_LANES || %%MEM_LANES == SNOW5G_LANE1_ONLY
+        vextracti32x4   XWORD(%%TEMP2), %%KEYSTREAM_SAVE_REG, 1
+        vmovdqu8        XWORD(%%LFSR_A_NEW){k3}{z}, [%%SRC_PTR1 + %%OFFSET]
+        vpxorq          XWORD(%%TEMP2), XWORD(%%TEMP2), XWORD(%%LFSR_A_NEW)
+        vmovdqu8        [%%DST_PTR1 + %%OFFSET]{k3}, XWORD(%%TEMP2)
+%endif
+
+        ;; FSM clock in R3X form around the LFSR update (FSM_R3 holds R3 ^ LFSR_A_HDQ);
+        ;; the keystream is fed back under %%KREG_INIT for lanes in init mode
+        vpaddw          %%LFSR_A_NEW, %%FSM_R3, %%FSM_R2        ;; T = R3X + R2 (sigma input)
+        SNOW5G_LFSR_UPDATE %%LFSR_A_LDQ, %%LFSR_A_HDQ, %%LFSR_B_LDQ, %%LFSR_B_HDQ, \
+                %%TEMP1, %%LFSR_B_NEW, %%KEYSTREAM_SAVE_REG, %%KREG_INIT, %%TEMP2, %%KEYSTREAM_SAVE_REG
+        SNOW5G_FSM_CLOCK_2_R3X %%FSM_R1, %%FSM_R2, %%FSM_R3, %%LFSR_A_HDQ, %%CONST_ZERO, %%LFSR_A_NEW
+
+%endmacro
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; SNOW5G cipher - generates keystream blocks for lane pair 0 (2 buffers)
+;; Clobbers k2/k3 (lane 0/1 load/store masks, loaded from the state).
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+%macro SNOW5G_KEYSTREAM_X2 21
+%xdefine %%STATE_PTR            %1  ;; [in] FSM_LFSR state structure pointer
+%xdefine %%COUNT                %2  ;; [in/clobbered] number of 16-byte blocks
+%xdefine %%SRC_PTRS             %3  ;; [in] address of array of pointers to src
+%xdefine %%DST_PTRS             %4  ;; [in] address of array of pointers to dst
+%xdefine %%OFFSET               %5  ;; [out] 64bit register with current offset
+%xdefine %%TGP0                 %6  ;; [clobbered] temporary 64bit register
+%xdefine %%TGP1                 %7  ;; [clobbered] temporary 64bit register
+%xdefine %%KREG1                %8  ;; [in] k-register with LP_INIT_MASK for pair 0
+%xdefine %%FSM_R1               %9  ;; [in/out] ymm: lane-pair-0 FSM_R1 (state)
+%xdefine %%FSM_R2               %10 ;; [in/out] ymm: lane-pair-0 FSM_R2 (state)
+%xdefine %%FSM_R3               %11 ;; [in/out] ymm: lane-pair-0 FSM_R3 (state)
+%xdefine %%LFSR_A_LDQ           %12 ;; [in/out] ymm: lane-pair-0 LFSR_A_LDQ (state)
+%xdefine %%LFSR_A_HDQ           %13 ;; [in/out] ymm: lane-pair-0 LFSR_A_HDQ (state)
+%xdefine %%LFSR_B_LDQ           %14 ;; [in/out] ymm: lane-pair-0 LFSR_B_LDQ (state)
+%xdefine %%LFSR_B_HDQ           %15 ;; [in/out] ymm: lane-pair-0 LFSR_B_HDQ (state)
+%xdefine %%LFSR_A_NEW_SCR       %16 ;; [clobbered] ymm scratch (LFSR_UPDATE new-A)
+%xdefine %%LFSR_B_NEW_SCR       %17 ;; [clobbered] ymm scratch (LFSR_UPDATE new-B)
+%xdefine %%KEYSTREAM_SCR        %18 ;; [clobbered] ymm scratch (keystream save)
+%xdefine %%TEMP1_SCR            %19 ;; [clobbered] ymm scratch
+%xdefine %%TEMP2_SCR            %20 ;; [clobbered] ymm scratch
+%xdefine %%CONST_ZERO_REG       %21 ;; [clobbered] ymm: zeroed (AES round key)
+
+        test            DWORD(%%COUNT), DWORD(%%COUNT)
+        jz              %%end_key_stream_x2
+
+        xor             %%OFFSET, %%OFFSET
+        LFSR_FSM_STATE_X2 %%STATE_PTR, LOAD, %%FSM_R1, %%FSM_R2, %%FSM_R3, \
+                %%LFSR_A_LDQ, %%LFSR_A_HDQ, %%LFSR_B_LDQ, %%LFSR_B_HDQ
+
+        mov             r12, [%%DST_PTRS + 0]
+        mov             r13, [%%DST_PTRS + 8]
+        kmovw           k2, [%%STATE_PTR + _snow5g_args_LD_ST_MASK + 0]
+        kmovw           k3, [%%STATE_PTR + _snow5g_args_LD_ST_MASK + 2]
+
+        vpxorq          %%CONST_ZERO_REG, %%CONST_ZERO_REG, %%CONST_ZERO_REG
+
+        mov             %%TGP0, [%%SRC_PTRS + 0]
+        mov             %%TGP1, [%%SRC_PTRS + 8]
+        ;; A lane in init/idle mode (zero k2/k3) must not access memory at all:
+        ;; even masked-out loads/stores walking with the shared offset stall on
+        ;; each other. Select a loop that issues memory operations only for the
+        ;; working lanes.
+        vpxorq          %%FSM_R3, %%FSM_R3, %%LFSR_A_HDQ        ;; R3X = R3 ^ LFSR_A_HDQ
+        ;; Loop variants in emission order: both lanes (fall through), lane 1 only
+        ;; (reached via _lane0_off, falls through from it), lane 0 only, no lanes.
+        ktestw          k2, k2
+        jz              %%_lane0_off
+        ktestw          k3, k3
+        jz              %%_loop_lane0
+%assign %%IDX 0
+%rep 4
+%if %%IDX == 0
+%assign %%ML SNOW5G_BOTH_LANES
+%elif %%IDX == 1
+%assign %%ML SNOW5G_LANE1_ONLY
+align_label
+%%_lane0_off:
+        ktestw          k3, k3
+        jz              %%_loop_none
+%elif %%IDX == 2
+%assign %%ML SNOW5G_LANE0_ONLY
+%else
+%assign %%ML SNOW5G_NO_LANES
+%endif
+        ;; jump targets of the lane 0 only / no lanes loops are the aligned loop heads
+align_loop
+%if %%IDX == 2
+%%_loop_lane0:
+%elif %%IDX == 3
+%%_loop_none:
+%endif
+%%next_keyword_x2_ %+ %%IDX:
+        SNOW5G_ENC_DEC_LANE_PAIR_X2 %%FSM_R1, %%FSM_R2, %%FSM_R3, \
+                %%LFSR_A_LDQ, %%LFSR_A_HDQ, %%LFSR_B_LDQ, %%LFSR_B_HDQ, \
+                %%LFSR_A_NEW_SCR, %%LFSR_B_NEW_SCR, %%KEYSTREAM_SCR, %%TEMP1_SCR, %%TEMP2_SCR, \
+                %%TGP0, %%TGP1, r12, r13, %%OFFSET, \
+                %%CONST_ZERO_REG, %%ML, %%KREG1
+
+        add             %%OFFSET, 16
+        dec             %%COUNT
+        jnz             %%next_keyword_x2_ %+ %%IDX
+%if %%IDX < 3
+        jmp             %%_loops_done
+%endif
+%assign %%IDX (%%IDX + 1)
+%endrep
+align_label
+%%_loops_done:
+        vpxorq          %%FSM_R3, %%FSM_R3, %%LFSR_A_HDQ        ;; R3 = R3X ^ LFSR_A_HDQ
+
+        LFSR_FSM_STATE_X2 %%STATE_PTR, STORE, %%FSM_R1, %%FSM_R2, %%FSM_R3, \
+                %%LFSR_A_LDQ, %%LFSR_A_HDQ, %%LFSR_B_LDQ, %%LFSR_B_HDQ
+
+%%end_key_stream_x2:
+
+%endmacro
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; Load key data via pointer array into YMM for a lane pair
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+%macro LOAD_KEY_PAIR 5
+%define %%KEY_PTRS      %1  ;; [in] pointer to array of key pointers
+%define %%LANE_LO       %2  ;; [in] low lane index
+%define %%LANE_HI       %3  ;; [in] high lane index
+%define %%OFFSET        %4  ;; [in] offset within key (0 or 16)
+%define %%DEST          %5  ;; [out] destination YMM register
+        mov     r10, [%%KEY_PTRS + %%LANE_LO * 8]
+        mov     r11, [%%KEY_PTRS + %%LANE_HI * 8]
+        vmovdqu32 XWORD(%%DEST), [r10 + %%OFFSET]
+        vinserti32x4 %%DEST, %%DEST, [r11 + %%OFFSET], 1
+%endmacro
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; XOR key data into a register for a lane pair
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+%macro XOR_KEY_INTO_REG 6
+%define %%KEY_PTRS      %1  ;; [in] pointer to array of key pointers
+%define %%LANE_LO       %2  ;; [in] low lane index
+%define %%LANE_HI       %3  ;; [in] high lane index
+%define %%OFFSET        %4  ;; [in] offset within key (0 or 16)
+%define %%REG           %5  ;; [in/out] register to XOR into
+%define %%TMP           %6  ;; [clobbered] temporary ymm register
+        mov     r10, [%%KEY_PTRS + %%LANE_LO * 8]
+        mov     r11, [%%KEY_PTRS + %%LANE_HI * 8]
+        vmovdqu32 XWORD(%%TMP), [r10 + %%OFFSET]
+        vinserti32x4 %%TMP, %%TMP, [r11 + %%OFFSET], 1
+        vpxorq  %%REG, %%REG, %%TMP
+%endmacro
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; FSM clock with the R3 ^ A_HDQ XOR folded into the AES round key, for cipher-phase loops
+;; and for rounds with init keystream feedback into the LFSR.
+;;
+;; Convention: the loop carries R3X = R3 ^ A_HDQ, with A_HDQ of the CURRENT state.
+;; R3 is only ever read as (A_HDQ ^ R3), so
+;;     T   = R3X + R2                       (no XOR)
+;;     R3X'= AESENC(R2, round key = A_HDQ') (= AESR(R2) ^ A_HDQ')
+;;     R2' = AESENC(R1, zero)
+;;     R1' = sigma(T)
+;; A_HDQ' is the LFSR A high dqword AFTER this round's LFSR update, including the keystream
+;; feedback of lanes in init mode, so the round is split: the caller computes T (vpaddw T,
+;; R3X, R2) before the LFSR update, this macro does the rest after it. R3X' must not be
+;; computed before the feedback is XORed into A_HDQ'.
+;; R2 is read by R3X' before R2' overwrites it, in program order; register renaming
+;; removes the false dependency, no move is needed.
+;; Enter the loop with R3X = R3 ^ A_HDQ and leave it with R3 = R3X ^ A_HDQ.
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+%macro SNOW5G_FSM_CLOCK_2_R3X 6
+%define %%FSM_R1     %1  ;; [in/out] ymm: FSM R1
+%define %%FSM_R2     %2  ;; [in/out] ymm: FSM R2
+%define %%FSM_R3X    %3  ;; [in/out] ymm: R3 ^ A_HDQ, for the next round
+%define %%A_HDQ_NEXT %4  ;; [in] ymm: LFSR A high dqword after the LFSR update (incl. init feedback)
+%define %%ZERO       %5  ;; [in] ymm: all zero (AES round key of R2')
+%define %%TEMP       %6  ;; [in] ymm: T = R3X + R2, computed before the LFSR update
+        vaesenc         %%FSM_R3X, %%FSM_R2, %%A_HDQ_NEXT
+        vaesenc         %%FSM_R2, %%FSM_R1, %%ZERO
+        vpshufb         %%FSM_R1, %%TEMP, [rel sigma]
+%endmacro
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; 2-lane (single lane pair L01) helpers for NCA4
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; Init LFSR/FSM state for 2 lanes (uses L01 registers only)
+%macro SNOW5G_INIT_STATE_X2 10
+%define %%KEY_PTRS      %1
+%define %%IV_PTR        %2
+%define %%FSM_R1        %3  ;; [clobbered]
+%define %%FSM_R2        %4  ;; [clobbered]
+%define %%FSM_R3        %5  ;; [clobbered]
+%define %%LFSR_A_LDQ    %6  ;; [clobbered]
+%define %%LFSR_A_HDQ    %7  ;; [clobbered]
+%define %%LFSR_B_LDQ    %8  ;; [clobbered]
+%define %%LFSR_B_HDQ    %9  ;; [clobbered]
+%define %%TEMP0         %10 ;; [clobbered]
+        vpxorq          %%TEMP0, %%TEMP0, %%TEMP0
+        vmovdqa32       %%FSM_R1, %%TEMP0
+        vmovdqa32       %%FSM_R2, %%TEMP0
+        vmovdqa32       %%FSM_R3, %%TEMP0
+        vmovdqa32       %%LFSR_B_LDQ, %%TEMP0
+        ;; IVs are stored per lane as 16B; a 32B load of two 16B stores would
+        ;; not store-forward, so load each half separately.
+        vmovdqu64       XWORD(%%LFSR_A_LDQ), [%%IV_PTR]
+        vinserti32x4    %%LFSR_A_LDQ, %%LFSR_A_LDQ, [%%IV_PTR + 16], 1
+        LOAD_KEY_PAIR   %%KEY_PTRS, 0, 1, 0,  %%LFSR_A_HDQ
+        LOAD_KEY_PAIR   %%KEY_PTRS, 0, 1, 16, %%LFSR_B_HDQ
+%endmacro
+
+;; 17-round SNOW5G init for 2 lanes (uses L01 only)
+%macro SNOW5G_INIT_ROUNDS_X2 15
+%define %%KEY_PTRS      %1
+%define %%KEYSTREAM_OFF %2  ;; [in] stack offset for keystream scratch
+%define %%FSM_R1        %3  ;; [in/out]
+%define %%FSM_R2        %4  ;; [in/out]
+%define %%FSM_R3        %5  ;; [in/out]
+%define %%LFSR_A_LDQ    %6  ;; [in/out]
+%define %%LFSR_A_HDQ    %7  ;; [in/out]
+%define %%LFSR_B_LDQ    %8  ;; [in/out]
+%define %%LFSR_B_HDQ    %9  ;; [in/out]
+%define %%SAVE_A        %10 ;; [clobbered]
+%define %%SAVE_B        %11 ;; [clobbered]
+%define %%TEMP0         %12 ;; [clobbered]
+%define %%TEMP1         %13 ;; [clobbered]
+%define %%LOOP_CTR      %14 ;; [clobbered] 32-bit capable GP register
+%define %%K_ONES        %15 ;; [clobbered] k-register (set to all-ones)
+        kxnord  %%K_ONES, %%K_ONES, %%K_ONES
+        mov     DWORD(%%LOOP_CTR), 15
+align_loop
+%%init_loop_x2:
+        SNOW5G_KEYSTREAM_ONLY_ROUND_X2 %%FSM_R1, %%FSM_R2, %%FSM_R3, \
+                %%LFSR_A_LDQ, %%LFSR_A_HDQ, %%LFSR_B_LDQ, %%LFSR_B_HDQ, \
+                %%SAVE_A, %%SAVE_B, %%KEYSTREAM_OFF, \
+                %%TEMP0, %%TEMP1, %%K_ONES
+        dec     DWORD(%%LOOP_CTR)
+        jnz     %%init_loop_x2
+        XOR_KEY_INTO_REG %%KEY_PTRS, 0, 1, 0,  %%FSM_R1, %%TEMP0
+        SNOW5G_KEYSTREAM_ONLY_ROUND_X2 %%FSM_R1, %%FSM_R2, %%FSM_R3, \
+                %%LFSR_A_LDQ, %%LFSR_A_HDQ, %%LFSR_B_LDQ, %%LFSR_B_HDQ, \
+                %%SAVE_A, %%SAVE_B, %%KEYSTREAM_OFF, \
+                %%TEMP0, %%TEMP1, %%K_ONES
+        XOR_KEY_INTO_REG %%KEY_PTRS, 0, 1, 16, %%FSM_R1, %%TEMP0
+%endmacro
+
+;; Store 2-lane state (lanes 0 and 1, 112 bytes each)
+%macro STATE_STORE_NCA4_X2 8
+%define %%STATE_PTR     %1
+%define %%FSM_R1        %2
+%define %%FSM_R2        %3
+%define %%FSM_R3        %4
+%define %%LFSR_A_LDQ    %5
+%define %%LFSR_A_HDQ    %6
+%define %%LFSR_B_LDQ    %7
+%define %%LFSR_B_HDQ    %8
+        vmovdqu32       [%%STATE_PTR + 0*112 + 0*16], XWORD(%%FSM_R1)
+        vmovdqu32       [%%STATE_PTR + 0*112 + 1*16], XWORD(%%FSM_R2)
+        vmovdqu32       [%%STATE_PTR + 0*112 + 2*16], XWORD(%%FSM_R3)
+        vmovdqu32       [%%STATE_PTR + 0*112 + 3*16], XWORD(%%LFSR_A_LDQ)
+        vmovdqu32       [%%STATE_PTR + 0*112 + 4*16], XWORD(%%LFSR_A_HDQ)
+        vmovdqu32       [%%STATE_PTR + 0*112 + 5*16], XWORD(%%LFSR_B_LDQ)
+        vmovdqu32       [%%STATE_PTR + 0*112 + 6*16], XWORD(%%LFSR_B_HDQ)
+        vextracti32x4   [%%STATE_PTR + 1*112 + 0*16], %%FSM_R1, 1
+        vextracti32x4   [%%STATE_PTR + 1*112 + 1*16], %%FSM_R2, 1
+        vextracti32x4   [%%STATE_PTR + 1*112 + 2*16], %%FSM_R3, 1
+        vextracti32x4   [%%STATE_PTR + 1*112 + 3*16], %%LFSR_A_LDQ, 1
+        vextracti32x4   [%%STATE_PTR + 1*112 + 4*16], %%LFSR_A_HDQ, 1
+        vextracti32x4   [%%STATE_PTR + 1*112 + 5*16], %%LFSR_B_LDQ, 1
+        vextracti32x4   [%%STATE_PTR + 1*112 + 6*16], %%LFSR_B_HDQ, 1
+%endmacro
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; Generate H, Q, P keystream blocks for 2 lanes
+;; Optionally stores initialized SNOW5G state
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+%macro SNOW5G_GENERATE_HQP_X2 19
+%define %%KEYS          %1  ;; [in] pointer to keys array
+%define %%IV            %2  ;; [in] pointer to IVs (16 bytes per lane)
+%define %%HQP_OUT       %3  ;; [in] pointer to HQP output (2 x 48 bytes)
+%define %%STATE_OUT     %4  ;; [in] pointer to state output (0 to skip)
+%define %%KEYSTREAM_OFF %5  ;; [in] stack offset for keystream scratch (32 bytes, 32B-aligned)
+%define %%FSM_R1        %6  ;; [clobbered] FSM R1 ymm register
+%define %%FSM_R2        %7  ;; [clobbered] FSM R2 ymm register
+%define %%FSM_R3        %8  ;; [clobbered] FSM R3 ymm register
+%define %%LFSR_A_LDQ    %9  ;; [clobbered] LFSR A low DQW ymm
+%define %%LFSR_A_HDQ    %10 ;; [clobbered] LFSR A high DQW ymm
+%define %%LFSR_B_LDQ    %11 ;; [clobbered] LFSR B low DQW ymm
+%define %%LFSR_B_HDQ    %12 ;; [clobbered] LFSR B high DQW ymm
+%define %%TEMP0         %13 ;; [clobbered] temporary ymm
+%define %%TEMP1         %14 ;; [clobbered] temporary ymm
+%define %%SAVE_A        %15 ;; [clobbered] scratch ymm (LFSR A save)
+%define %%SAVE_B        %16 ;; [clobbered] scratch ymm (LFSR B save)
+%define %%LOOP_CTR      %17 ;; [clobbered] 32-bit capable GP register for init loop
+%define %%K_ONES        %18 ;; [clobbered] k-register (set to all-ones for init)
+%define %%K_ZERO        %19 ;; [clobbered] k-register (set to zero for HQP gen)
+
+        SNOW5G_INIT_STATE_X2 %%KEYS, %%IV, %%FSM_R1, %%FSM_R2, %%FSM_R3, \
+                %%LFSR_A_LDQ, %%LFSR_A_HDQ, %%LFSR_B_LDQ, %%LFSR_B_HDQ, %%TEMP0
+        SNOW5G_INIT_ROUNDS_X2 %%KEYS, %%KEYSTREAM_OFF, %%FSM_R1, %%FSM_R2, %%FSM_R3, \
+                %%LFSR_A_LDQ, %%LFSR_A_HDQ, %%LFSR_B_LDQ, %%LFSR_B_HDQ, \
+                %%SAVE_A, %%SAVE_B, %%TEMP0, %%TEMP1, %%LOOP_CTR, %%K_ONES
+
+        kxord   %%K_ZERO, %%K_ZERO, %%K_ZERO
+        SNOW5G_KEYSTREAM_ONLY_ROUND_X2 %%FSM_R1, %%FSM_R2, %%FSM_R3, \
+                %%LFSR_A_LDQ, %%LFSR_A_HDQ, %%LFSR_B_LDQ, %%LFSR_B_HDQ, \
+                %%SAVE_A, %%SAVE_B, %%KEYSTREAM_OFF, \
+                %%TEMP0, %%TEMP1, %%K_ZERO
+        vmovdqa32       %%TEMP0, [rsp + %%KEYSTREAM_OFF]
+        vmovdqu32       [%%HQP_OUT + 0*48 + 0], XWORD(%%TEMP0)
+        vextracti32x4   [%%HQP_OUT + 1*48 + 0], %%TEMP0, 1
+        SNOW5G_KEYSTREAM_ONLY_ROUND_X2 %%FSM_R1, %%FSM_R2, %%FSM_R3, \
+                %%LFSR_A_LDQ, %%LFSR_A_HDQ, %%LFSR_B_LDQ, %%LFSR_B_HDQ, \
+                %%SAVE_A, %%SAVE_B, %%KEYSTREAM_OFF, \
+                %%TEMP0, %%TEMP1, %%K_ZERO
+        vmovdqa32       %%TEMP0, [rsp + %%KEYSTREAM_OFF]
+        vmovdqu32       [%%HQP_OUT + 0*48 + 16], XWORD(%%TEMP0)
+        vextracti32x4   [%%HQP_OUT + 1*48 + 16], %%TEMP0, 1
+        SNOW5G_KEYSTREAM_ONLY_ROUND_X2 %%FSM_R1, %%FSM_R2, %%FSM_R3, \
+                %%LFSR_A_LDQ, %%LFSR_A_HDQ, %%LFSR_B_LDQ, %%LFSR_B_HDQ, \
+                %%SAVE_A, %%SAVE_B, %%KEYSTREAM_OFF, \
+                %%TEMP0, %%TEMP1, %%K_ZERO
+        vmovdqa32       %%TEMP0, [rsp + %%KEYSTREAM_OFF]
+        vmovdqu32       [%%HQP_OUT + 0*48 + 32], XWORD(%%TEMP0)
+        vextracti32x4   [%%HQP_OUT + 1*48 + 32], %%TEMP0, 1
+
+%ifnum %%STATE_OUT
+%if %%STATE_OUT != 0
+        STATE_STORE_NCA4_X2 %%STATE_OUT, %%FSM_R1, %%FSM_R2, %%FSM_R3, \
+                %%LFSR_A_LDQ, %%LFSR_A_HDQ, %%LFSR_B_LDQ, %%LFSR_B_HDQ
+%endif
+%else
+        test    %%STATE_OUT, %%STATE_OUT
+        jz      %%skip_state_store
+        STATE_STORE_NCA4_X2 %%STATE_OUT, %%FSM_R1, %%FSM_R2, %%FSM_R3, \
+                %%LFSR_A_LDQ, %%LFSR_A_HDQ, %%LFSR_B_LDQ, %%LFSR_B_HDQ
+%%skip_state_store:
+%endif
+%endmacro
+
+mksection stack-noexec
+
+%endif ; _SNOW5G_X2_VAES_AVX512_ASM_
